@@ -1,0 +1,975 @@
+---
+title: "Final Project: Reanalysis of a Rat Odor Discrimination Data Set"
+subtitle: "Nick Borruso"
+format: pdf
+---
+
+Table of Contents:
+
+- Line 17: Data cleaning
+- Line 309: Selectivity analysis
+- Line 580: Decoding
+- Line 639: PCA
+
+
+Using AI-generated code to convert all data to .rda and combine all .rda's for each animal to have a large df of activity across sessions
+
+```{r}
+# Usage:
+# convert_all("path/to/data", "path/to/raster_files")
+
+
+library(R.matlab)
+
+make_labels <- function(ev, keep) {
+  flag <- function(x) !is.na(x) & as.numeric(x) == 1
+  has_processed <- all(c("Correct", "Error", "ChoiceMissed", "ChoiceDir") %in% names(ev))
+
+  odor_id  <- ev$OdorValveID[keep]
+  choice_v <- if (!is.null(ev$ChoiceDir)) ev$ChoiceDir[keep] else ev$WaterPokeID[keep]
+  choice   <- ifelse(is.na(choice_v), "none", ifelse(choice_v == 1, "left", "right"))
+  rewarded <- if (!is.null(ev$ChoiceRewarded)) flag(ev$ChoiceRewarded[keep]) else ev$WaterValveID[keep] > 0
+  valid    <- flag(ev$BaseValid[keep]) & flag(ev$OdorPokeValid[keep]) & flag(ev$WaterPokeValid[keep])
+
+  if (has_processed) {
+    category <- ifelse(ev$OdorCategory[keep] == 1, "left", "right")
+    ratio    <- as.numeric(ev$OdorRatio[keep])
+    outcome  <- ifelse(flag(ev$Correct[keep]), "correct",
+                ifelse(flag(ev$Error[keep]), "error",
+                ifelse(flag(ev$ChoiceMissed[keep]), "choice_missed", "unclassified")))
+    labels <- data.frame(
+      labels.odor            = paste0("odor_", odor_id),
+      labels.odor_ratio      = paste0("ratio_", ratio),          # % of odor A
+      labels.category        = category,
+      labels.difficulty      = ifelse(ratio %in% c(0, 100), "easy", "hard"),
+      labels.choice          = choice,
+      labels.outcome         = outcome,
+      labels.rewarded        = ifelse(rewarded, "rewarded", "unrewarded"),
+      labels.reward_missed   = ifelse(flag(ev$RewardMissed[keep]), "yes", "no"),
+      labels.valid           = ifelse(valid, "valid", "invalid"),
+      labels.odor_samp_dur   = ev$OdorSampDur[keep],             # seconds
+      labels.movement_dur    = ev$MovementDur[keep],
+      labels.water_wait_dur  = ev$WaterWaitDur[keep],
+      stringsAsFactors = FALSE
+    )
+  } else {
+    # Only the raw TrialEvents.mat: infer category/outcome from odor ID and choice.
+    # Trials whose side wasn't recorded come out as "no_choice" even if they were errors.
+    # Valve numbering differs between sessions (e.g. 1,2,5,6), so only guess for valves 1-4.
+    if (!all(odor_id %in% 1:4))
+      stop("odor valve IDs ", paste(sort(unique(odor_id)), collapse = ","),
+           " can't be mapped to categories without TrialEvents2.mat (OdorRatio/OdorCategory)")
+    category <- ifelse(odor_id <= 2, "left", "right")
+    labels <- data.frame(
+      labels.odor       = paste0("odor_", odor_id),
+      labels.category   = category,
+      labels.difficulty = ifelse(odor_id %in% c(1, 4), "easy", "hard"),
+      labels.choice     = choice,
+      labels.outcome    = ifelse(choice == "none", "no_choice",
+                                 ifelse(choice == category, "correct", "error")),
+      labels.rewarded   = ifelse(rewarded, "rewarded", "unrewarded"),
+      labels.valid      = ifelse(valid, "valid", "invalid"),
+      stringsAsFactors = FALSE
+    )
+  }
+  labels
+}
+
+make_raster_data <- function(spike_times_s, ev,
+                             align_event = "OdorValveOn",
+                             window_ms = c(-1000, 2000),
+                             unit_name = "unit",
+                             session_name = NA_character_,
+                             events_file = NA_character_) {
+
+  # Absolute (session) time of the alignment event on each trial, in seconds
+  align_abs <- ev$TrialStart + ev[[align_event]]
+  keep <- which(!is.na(align_abs))
+
+  bin_starts <- seq(window_ms[1], window_ms[2] - 1)   # 1 ms bins
+  n_bins <- length(bin_starts)
+  spikes <- sort(spike_times_s)
+
+  counts <- matrix(0L, nrow = length(keep), ncol = n_bins)
+  for (i in seq_along(keep)) {
+    t0 <- align_abs[keep[i]]
+    s <- spikes[spikes >= t0 + window_ms[1] / 1000 & spikes < t0 + window_ms[2] / 1000]
+    if (length(s) == 0) next
+    idx <- floor((s - t0) * 1000 - window_ms[1]) + 1
+    counts[i, ] <- tabulate(idx, nbins = n_bins)
+  }
+  time_df <- as.data.frame(counts)
+  names(time_df) <- paste0("time.", bin_starts, "_", bin_starts + 1)
+
+  site_df <- data.frame(
+    site_info.session     = rep(session_name, length(keep)),
+    site_info.unit        = rep(unit_name, length(keep)),
+    site_info.align_event = rep(align_event, length(keep)),
+    site_info.events_file = rep(events_file, length(keep)),
+    stringsAsFactors = FALSE
+  )
+
+  raster_data <- cbind(site_df, make_labels(ev, keep), trial_number = keep, time_df)
+  attr(raster_data, "class") <- c("raster_data", "data.frame")
+  raster_data
+}
+
+read_trial_events <- function(path) {
+  ev <- readMat(path)
+  ev <- ev[!grepl("^__", names(ev))]
+  as.data.frame(lapply(ev, function(x) as.vector(x)))
+}
+
+read_spike_times <- function(path) {
+  m <- readMat(path)
+  ts <- if (!is.null(m$TS)) m$TS else m[[1]]
+  as.vector(ts) / 1e4                                    # 100 us ticks -> seconds
+}
+
+convert_all <- function(data_dir, out_dir,
+                        align_event = "OdorValveOn",
+                        window_ms = c(-1000, 2000),
+                        events_names = c("TrialEvents2.mat", "TrialEvents.mat"),  # first found wins
+                        overwrite = FALSE) {
+
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+  mats <- list.files(data_dir, pattern = "\\.mat$", recursive = TRUE, full.names = TRUE)
+  # Any TrialEvents*.mat is trial data, not a unit
+  unit_files <- mats[!grepl("^TrialEvents.*\\.mat$", basename(mats))]
+
+  results <- data.frame(unit_file = unit_files, events_file = NA_character_,
+                        output = NA_character_, n_trials = NA_integer_,
+                        status = NA_character_, stringsAsFactors = FALSE)
+
+  # Read each folder's trial events once, then convert every unit in that folder
+  for (folder in unique(dirname(unit_files))) {
+    rows <- which(dirname(unit_files) == folder)
+    candidates <- file.path(folder, events_names)
+    events_path <- candidates[file.exists(candidates)][1]
+    if (is.na(events_path)) {
+      results$status[rows] <- "no TrialEvents file in folder"
+      next
+    }
+    ev <- read_trial_events(events_path)
+    session <- basename(folder)
+    results$events_file[rows] <- basename(events_path)
+
+    # Recreate the session folder in out_dir with "_rda" added, e.g. 101 -> 101_rda
+    session_out <- file.path(out_dir, paste0(session, "_rda"))
+    dir.create(session_out, showWarnings = FALSE, recursive = TRUE)
+
+    for (r in rows) {
+      unit <- tools::file_path_sans_ext(basename(unit_files[r]))
+      out_path <- file.path(session_out, paste0(unit, "_raster_data.rda"))
+      results$output[r] <- out_path
+      if (file.exists(out_path) && !overwrite) {
+        results$status[r] <- "skipped (exists)"
+        next
+      }
+      results$status[r] <- tryCatch({
+        raster_data <- make_raster_data(read_spike_times(unit_files[r]), ev,
+                                        align_event, window_ms, unit, session,
+                                        basename(events_path))
+        save(raster_data, file = out_path)
+        results$n_trials[r] <- nrow(raster_data)
+        "ok"
+      }, error = function(e) paste("error:", conditionMessage(e)))
+      message(sprintf("[%d/%d] %s/%s (%s): %s", r, nrow(results), basename(session_out), basename(out_path),
+                      basename(events_path), results$status[r]))
+    }
+  }
+  invisible(results)
+}
+
+```
+
+AI-written function to read all the .rda files (so that they can all exist in the environment at the same time)
+
+```{r}
+
+load_rasters <- function(root, compact = FALSE, strip_suffix = "_rda$") {
+  load_one <- function(f) {
+    e <- new.env()
+    load(f, envir = e)
+    if (!exists("raster_data", envir = e, inherits = FALSE))
+      stop("no object named raster_data in ", f)
+    e$raster_data
+  }
+
+  animals <- list.dirs(root, full.names = TRUE, recursive = FALSE)
+  out <- list()
+  for (a in animals) {
+    animal <- basename(a)
+    sessions <- list.dirs(a, full.names = TRUE, recursive = FALSE)
+    for (s in sessions) {
+      files <- list.files(s, pattern = "_raster_data\\.rda$", full.names = TRUE)
+      if (length(files) == 0) next
+      session <- sub(strip_suffix, "", basename(s))
+      units <- lapply(files, function(f) {
+        r <- load_one(f)
+        r$site_info.animal <- animal
+        r <- r[c("site_info.animal", setdiff(names(r), "site_info.animal"))]  # put it first
+        if (compact) to_compact(r) else r
+      })
+      names(units) <- sub("_raster_data\\.rda$", "", basename(files))
+      out[[animal]][[session]] <- units
+    }
+  }
+  n <- sum(vapply(out, function(x) sum(lengths(x)), numeriNULL))
+  message(sprintf("Loaded %d units from %d animals, %d sessions",
+                  n, length(out), sum(lengths(out))))
+  out
+}
+
+# Compact form of one unit: 3 items instead of ~3,000 columns, so viewers stay collapsible.
+#   site_info: one-row data frame   labels: trials x labels (+ trial_number)
+#   spikes:    trials x time-bins integer matrix (column names are the time bins)
+to_compact <- function(r) {
+  nm <- names(r)
+  tc <- grepl("^time\\.", nm)
+  list(site_info = as.data.frame(r[1, grepl("^site_info\\.", nm), drop = FALSE]),
+       labels    = as.data.frame(r[, grepl("^labels\\.", nm) | nm == "trial_number", drop = FALSE]),
+       spikes    = as.matrix(as.data.frame(r[, tc, drop = FALSE])))
+}
+
+# Back to NeuroDecodeR raster format (identical to the original .rda contents + site_info.animal)
+as_raster_data <- function(u) {
+  if (inherits(u, "raster_data")) return(u)
+  site <- u$site_info[rep(1, nrow(u$labels)), , drop = FALSE]
+  rownames(site) <- NULL
+  time_df <- as.data.frame(u$spikes)
+  names(time_df) <- colnames(u$spikes)
+  r <- cbind(site, u$labels, time_df)
+  attr(r, "class") <- c("raster_data", "data.frame")
+  r
+}
+
+# One row per unit: a browsable table of contents for the nested list
+raster_index <- function(rasters) {
+  rows <- list()
+  for (a in names(rasters)) for (s in names(rasters[[a]])) for (u in names(rasters[[a]][[s]])) {
+    x <- rasters[[a]][[s]][[u]]
+    m <- if (is.matrix(x$spikes)) x$spikes else as.matrix(as.data.frame(x[, grepl("^time\\.", names(x))]))
+    lab <- if (!is.null(x$labels)) x$labels else x
+    rows[[length(rows) + 1]] <- data.frame(
+      animal = a, session = s, unit = u, n_trials = nrow(m), n_bins = ncol(m),
+      n_spikes = sum(m), mean_rate_hz = round(sum(m) / (nrow(m) * ncol(m) / 1000), 2),
+      n_correct = sum(lab$labels.outcome == "correct"), n_error = sum(lab$labels.outcome == "error"),
+      stringsAsFactors = FALSE)
+  }
+  do.call(rbind, rows)
+}
+
+# Flatten to a single-level list named "animal/session/unit", handy for lapply over every unit
+flatten_rasters <- function(rasters) {
+  flat <- list()
+  for (a in names(rasters)) for (s in names(rasters[[a]])) for (u in names(rasters[[a]][[s]]))
+    flat[[paste(a, s, u, sep = "/")]] <- rasters[[a]][[s]][[u]]
+  flat
+}
+
+load_rasters_df <- function(root, strip_suffix = "_rda$") {
+  pieces <- list()
+  for (a in list.dirs(root, full.names = TRUE, recursive = FALSE)) {
+    for (s in list.dirs(a, full.names = TRUE, recursive = FALSE)) {
+      for (f in list.files(s, pattern = "_raster_data\\.rda$", full.names = TRUE)) {
+        e <- new.env()
+        load(f, envir = e)
+        r <- as.data.frame(unclass(e$raster_data), check.names = FALSE, stringsAsFactors = FALSE)
+        ids <- data.frame(animal  = basename(a),
+                          session = sub(strip_suffix, "", basename(s)),
+                          neuron  = sub("_raster_data\\.rda$", "", basename(f)),
+                          stringsAsFactors = FALSE)
+        pieces[[length(pieces) + 1]] <- cbind(ids[rep(1, nrow(r)), ], r)
+      }
+    }
+  }
+  if (length(pieces) == 0) stop("no *_raster_data.rda files found under ", root)
+
+  # Line up columns across units (union, in first-seen order; time.* kept last)
+  all_cols <- unique(unlist(lapply(pieces, names)))
+  all_cols <- c(all_cols[!grepl("^time\\.", all_cols)], all_cols[grepl("^time\\.", all_cols)])
+  pieces <- lapply(pieces, function(p) {
+    for (m in setdiff(all_cols, names(p))) p[[m]] <- NA
+    p[all_cols]
+  })
+  out <- do.call(rbind, pieces)
+  rownames(out) <- NULL
+  message(sprintf("Loaded %d neurons (%d animals, %d sessions): %d rows x %d columns, %s",
+                  nrow(unique(out[c("animal", "session", "neuron")])), length(unique(out$animal)),
+                  nrow(unique(out[c("animal", "session")])), nrow(out), ncol(out),
+                  format(object.size(out), units = "MB")))
+  out
+}
+
+```
+
+This is where I will stop using AI for cleaning and work on a summary table/df for all the sessions/neurons.
+
+```{r}
+
+# Load the data as a single using the AI-written function
+rasters <- load_rasters_df("~/final_project/rda_files")
+
+load("~/final_project/rda_files/N1/040624_rda/Sc1_3_raster_data.rda")
+
+# Calculating firing counts for the time between OdorValveOn (t = 0) and OdorPokeOut (varies)
+
+which(colnames(rasters) == "time.0_1")
+
+# Calculating firing rate (same time as specified above)
+
+get_averages <- function(df) {
+  averages_vec <- NULL
+  for (i in 1:nrow(df)) {
+    duration_seconds <- df[i, "labels.odor_samp_dur"]
+    if (is.nan(duration_seconds) == T) {
+      averages_vec[i] <- NA
+    }
+    else if (duration_seconds >= 1.990) {
+      averages_vec[i] <- NA
+    }
+    else {
+    averages_vec[i] <- sum(df[i, 1021:(1021 + (duration_seconds * 1000))]) / duration_seconds
+    }
+    print(i)
+  }
+  return(averages_vec)
+}
+
+# Making the final table
+
+# These were run separately due to how long it took to calculate averages
+
+all_averages <- get_averages(rasters[1:10000, ])
+all_averages2 <- get_averages(rasters[10001:40000, ])
+all_averages3 <- get_averages(rasters[40001:70000, ])
+all_averages4 <- get_averages(rasters[70001:80000, ])
+all_averages5 <- get_averages(rasters[80001:170000, ])
+all_averages6 <- get_averages(rasters[170001:nrow(rasters), ])
+
+total_averages <- c(all_averages, all_averages2, all_averages3, all_averages4, all_averages5, all_averages6)
+
+final_table <- data.frame(animal = rasters$animal, 
+                          session = rasters$session, 
+                          neuron = rasters$neuron, 
+                          trial = rasters$trial_number,
+                          duration_s = rasters$labels.odor_samp_dur,
+                          rate_hz = total_averages,
+                          odor_ratio = rasters$labels.odor_ratio,
+                          difficulty = rasters$labels.difficulty,
+                          choice = rasters$labels.choice,
+                          outcome = rasters$labels.outcome,
+                          valid = rasters$labels.valid)
+
+library(dplyr)
+final_table <- final_table |> mutate(counts = rate_hz * duration_s)
+
+# Saving as RDS instead of CSV for efficiency/structure
+
+write.csv(final_table, "final_table", row.names = F)
+
+### No code above this comment should be run again
+```
+
+Start here for analysis
+
+```{r}
+
+# Load the original rasters and summary table
+
+rasters <- load_rasters_df("~/final_project/rda_files")
+
+final_table <- read.csv("final_table")
+
+```
+
+Determining percentage of selective neurons in each animal (are they selective for `odor_ratio`?)
+
+```{r}
+
+# Get firing rates for 300 ms baseline period before stimulus onset
+
+get_baseline <- function(df) {
+  baseline_vec <- NULL
+  for (i in 1:nrow(df)) {
+    duration_seconds <- df[i, "labels.odor_samp_dur"]
+    if (is.nan(duration_seconds) == T | duration_seconds >= 1.990) {
+      baseline_vec[i] <- NA
+    }
+    else {
+      baseline_vec[i] <- sum(df[i, 521:1021]) / 0.5
+    }
+    print(i)
+  }
+  return(baseline_vec)
+}
+
+all_base_rates <- get_baseline(rasters)
+
+baseline_table <- data.frame(animal = rasters$animal, 
+                          session = rasters$session, 
+                          neuron = rasters$neuron, 
+                          trial = rasters$trial_number,
+                          duration_s = rasters$labels.odor_samp_dur,
+                          rate_hz = all_base_rates,
+                          odor_ratio = rasters$labels.odor_ratio,
+                          difficulty = rasters$labels.difficulty,
+                          choice = rasters$labels.choice,
+                          outcome = rasters$labels.outcome,
+                          valid = rasters$labels.valid)
+
+baseline_table <- baseline_table |> mutate(counts = rate_hz * duration_s)
+
+write.csv(baseline_table, "baseline_table", row.names = F)
+```
+
+```{r}
+
+# Separate tables by animal
+
+final_table <- read.csv("~/final_project/final_table")
+baseline_table <- read.csv("~/final_project/baseline_table")
+
+N1 <- final_table |> dplyr::filter(animal == "N1")
+N48 <- final_table |> dplyr::filter(animal == "N48")
+N49 <- final_table |> dplyr::filter(animal == "N49")
+
+N1_base <- baseline_table |> dplyr::filter(animal == "N1")
+N48_base <- baseline_table |> dplyr::filter(animal == "N48")
+N49_base <- baseline_table |> dplyr::filter(animal == "N49")
+
+# Write a function to determine the percentage of selective neurons
+
+selective_percent <- function(df) {
+  df <- df |> 
+        na.omit() |> 
+        group_by(neuron, session) |> 
+        summarize(p_value = anova(lm(rate_hz ~ odor_ratio))[["Pr(>F)"]][1])
+  temp <- df$p_value
+  output <- length(which(temp < 0.05)) / length(temp)
+  return(output)
+}
+
+selec_vec <- c(selective_percent(N1), 
+               selective_percent(N48), 
+               selective_percent(N49))
+
+bases_vec <- c(selective_percent(N1_base), 
+               selective_percent(N48_base), 
+               selective_percent(N49_base))
+
+plot_frame <- data.frame(animal = rep(c("N1", "N48", "N49"), 2),
+                         group = rep(c("Baseline", "Test"), each = 3),
+                         value = c(bases_vec, selec_vec))
+
+library(ggplot2)
+
+# Plot results
+
+ggplot(plot_frame, aes(x = animal, y = value, fill = group)) +
+  geom_col(position = "dodge") + 
+  labs(title = "Selectivity to Odor Ratio",
+       x = "Animal",
+       y = "Percentage of Selective Neurons",
+       fill = "Time Period")
+
+# Convert p-values to booleans (0 for nonselective, 1 for selective)
+
+boolean_func <- function(df) {
+  result <- NULL
+  
+  df <- df |> 
+        na.omit() |> 
+        group_by(neuron) |> 
+        summarize(p_value = anova(lm(rate_hz ~ odor_ratio))[["Pr(>F)"]][1])
+  vec <- df$p_value
+  vec <- na.omit(vec)
+  
+  for (i in 1:length(vec)) {
+    if (vec[i] >= 0.05) {
+      result[i] <- 0
+    }
+    else if (vec[i] < 0.05) {
+      result[i] <- 1
+    }
+  }
+  return(result)
+}
+
+N1_boolean <- boolean_func(N1)
+N48_boolean <- boolean_func(N48)
+N49_boolean <- boolean_func(N49)
+
+N1_boolean_base <- boolean_func(N1_base)
+N48_boolean_base <- boolean_func(N48_base)
+N49_boolean_base <- boolean_func(N49_base)
+
+mcnemar.test(N1_boolean_base, N1_boolean)
+mcnemar.test(N48_boolean_base, N48_boolean)
+mcnemar.test(N49_boolean_base, N49_boolean)
+
+```
+
+Running a permutation test for the selectivity analysis (e.g., how does the variance of neuron firing rate change in response to the odor_ratio variable?)
+
+I decided to include baseline rate as a covariate so that odor_ratio is less confounded with baseline spiking on a per-neuron basis.
+
+I also excluded neurons with no firing (i.e., `rate_hz` = 0 for all trials in the baseline or odor exposure periods)
+
+```{r}
+
+# Retrieving all neuron names
+
+neurons <- unique(final_table$neuron)
+
+# Writing a function to calculate F statistics with the option of label shuffling
+
+calculate_F_stats <- function(odor_df, baseline_df, permute = F) {
+  F_stats <- NULL
+  for (i in 1:length(neurons)) {
+    # Extracting desired columns
+    temp_odor_rates <- odor_df |> filter(neuron == neurons[i]) |> pull(rate_hz)
+    temp_odor_labels <- odor_df |> filter(neuron == neurons[i]) |> pull(odor_ratio)
+    temp_baseline_rates <- baseline_df |> filter(neuron == neurons[i]) |> pull(rate_hz)
+    
+    # Option of label shuffling for a permutation test
+    if (permute) {
+      temp_odor_labels <- sample(temp_odor_labels)
+    }
+    
+    # Combining columns and calculating F-statistic
+    temp_df <- as.data.frame(cbind(temp_odor_rates, temp_odor_labels, temp_baseline_rates))
+    
+    temp_df$temp_odor_rates <- temp_df$temp_odor_rates |> as.numeric()
+    temp_df$temp_baseline_rates <- temp_df$temp_baseline_rates |> as.numeric()
+  
+    aov_model <- anova(lm(temp_odor_rates ~ temp_baseline_rates + temp_odor_labels, data = temp_df))
+    F_stats[i] <- aov_model[["temp_odor_labels", "F value"]]
+  }
+  return(mean(F_stats, na.rm = T))
+}
+
+real_F_stat <- calculate_F_stats(final_table, baseline_table)
+
+# I chose a size of 1000 because the function calculates about one average F-statistic per second
+
+permuted_F_stats <- NULL
+
+for (i in 1:1000) {
+  permuted_F_stats[i] <- calculate_F_stats(final_table, baseline_table, permute = T)
+  print(i)
+}
+
+write.csv(permuted_F_stats, "permuted_F_stats", row.names = F)
+
+permuted_F_stats <- read.csv("permuted_F_stats")[[1]]
+
+hist(permuted_F_stats,
+     col = "steelblue",
+     xlab = "Permuted F-statistic",
+     xlim = c(0, 7),
+     main = paste("Permutation Test for F-statistic, p = ", length(which(permuted_F_stats > real_F_stat)) / length(permuted_F_stats)))
+
+abline(v = real_F_stat, col = "red", lty = 2)
+```
+
+
+Decoding of an N1 session (~/final_project/rda_files/N1/040625_rda/)
+
+```{r}
+
+library(NeuroDecodeR)
+
+test_valid_raster_format("~/final_project/rda_files/decoding_data/Sc1_1_raster_data.rda")
+
+create_binned_data("~/final_project/rda_files/decoding_data/", file.path("~/final_project/rda_files/decoding_data/", "session_binned"), 150, 50)
+
+label_rep_info <- get_num_label_repetitions("~/final_project/rda_files/decoding_data/session_binned_150bins_50sampled.Rda", "odor_ratio") 
+plot(label_rep_info) 
+
+temp <- rasters |> filter(session == 040625)
+
+train_label_levels <- unique(temp$odor_ratio)
+test_label_levels <- unique(temp$odor_ratio)
+
+# Decoding using odor ratio
+
+the_datasource <- ds_basic("~/final_project/rda_files/decoding_data/session_binned_150bins_50sampled.Rda", labels = "odor_ratio", num_cv_splits = 5, num_label_repeats_per_cv_split = 14, num_resample_sites = 11)
+
+my_classifier <- cl_max_correlation()
+
+my_zscore <- fp_zscore()
+
+my_main_results <- rm_main_results()
+
+cross_validator <- cv_standard(datasource = the_datasource,
+                               classifier = my_classifier,
+                               feature_preprocessors = my_zscore,
+                               result_metrics = my_main_results,
+                               num_resample_runs = 10)
+
+DECODING_RESULTS <- run_decoding(cross_validator)
+
+2log_save_results(DECODING_RESULTS, "~/final_project/rda_files/decoding_data", "odor_final")
+
+# Decoding using difficulty
+
+label_rep_info2 <- get_num_label_repetitions("~/final_project/rda_files/decoding_data/session_binned_150bins_50sampled.Rda", "difficulty") 
+plot(label_rep_info2) 
+
+the_datasource2 <- ds_basic("~/final_project/rda_files/decoding_data/session_binned_150bins_50sampled.Rda", labels = "difficulty", num_cv_splits = 5, num_label_repeats_per_cv_split = 30, num_resample_sites = 11)
+
+cross_validator2 <- cv_standard(datasource = the_datasource2,
+                               classifier = my_classifier,
+                               feature_preprocessors = my_zscore,
+                               result_metrics = my_main_results,
+                               num_resample_runs = 10)
+
+DECODING_RESULTS2 <- run_decoding(cross_validator2)
+
+log_save_results(DECODING_RESULTS2, "~/final_project/rda_files/decoding_data", "difficulty_final")
+
+plot_main_results("~/final_project/rda_files/decoding_data", "odor")
+plot_main_results("~/final_project/rda_files/decoding_data", "difficulty")
+
+```
+
+Using AI-generated code to make sliding-scale binned dqta for PCA (the same format as the Kohn data: 100 ms bins, 10 ms slider). Pseudo-trials were used used to the many different recording sessions present in this data.
+
+```{r}
+
+make_pca_format <- function(df, label = "labels.odor_ratio", use_labels = NULL,
+                            bin_width = 100, step_ms = 10,
+                            n_per_label = NULL, valid_only = TRUE, seed = 1) {
+  if (!is.data.frame(df) || !all(c("animal", "session", "neuron") %in% names(df)))
+    stop("pass the combined data frame from load_rasters_df(), not the list from load_rasters()")
+  if (!label %in% names(df)) stop("no column called ", label)
+  set.seed(seed)
+  tc   <- grepl("^time\\.", names(df))
+  t_ms <- as.numeric(sub("^time\\.(-?[0-9]+)_.*$", "\\1", names(df)[tc]))   # start of each 1 ms bin
+
+  lab_all <- as.character(df[[label]])
+  keep <- !is.na(lab_all) & !grepl("_(NaN|NA)$", lab_all)     # e.g. "ratio_NaN" = not recorded
+  if (valid_only && "labels.valid" %in% names(df)) keep <- keep & df$labels.valid == "valid"
+  if (!is.null(use_labels)) keep <- keep & lab_all %in% use_labels
+  d <- df[keep, ]
+  if (nrow(d) == 0) stop("no trials with a value for ", label)
+  d[[label]] <- as.character(d[[label]])
+  labs <- sort(unique(d[[label]]))
+
+  neuron_id <- paste(d$animal, d$session, d$neuron, sep = "|")
+  # Trials per label per neuron; neurons missing a label can't be in the pseudo-population
+  counts <- table(neuron_id, factor(d[[label]], levels = labs))
+  has_all <- apply(counts, 1, min) > 0
+  if (!any(has_all)) {
+    coverage <- colSums(counts > 0)
+    stop("no neuron has trials of every label, so they can't share pseudo-trials.\n",
+         "Neurons with at least one trial of each label (of ", nrow(counts), "):\n  ",
+         paste(sprintf("%s: %d", names(coverage), coverage), collapse = "\n  "),
+         "\nUse use_labels = c(...) to keep a set of labels that the neurons share.\n",
+         "See which labels each session has with: table(df$session, df$", label, ")",
+         call. = FALSE)
+  }
+  if (is.null(n_per_label)) n_per_label <- min(counts[has_all, , drop = FALSE])
+  usable <- rownames(counts)[apply(counts, 1, min) >= n_per_label]
+  dropped <- setdiff(rownames(counts), usable)
+  if (length(usable) == 0) stop("no neuron has ", n_per_label, " trials of every label")
+
+  # Sliding windows: starts every step_ms, each covering bin_width 1 ms bins
+  starts <- seq(1, length(t_ms) - bin_width + 1, by = step_ms)
+  win_start <- t_ms[starts]
+  win_end   <- t_ms[starts] + bin_width           # window covers [start, end)
+
+  # For each neuron: rates (spikes/ms) in every window for its sampled trials, per label
+  site_rates <- lapply(usable, function(n) {
+    rows <- which(neuron_id == n)
+    S  <- as.matrix(d[rows, tc])
+    cs <- cbind(0, t(apply(S, 1, cumsum)))        # running spike count, col k+1 = through bin k
+    R  <- (cs[, starts + bin_width, drop = FALSE] - cs[, starts, drop = FALSE]) / bin_width
+    lab <- d[[label]][rows]
+    # n_per_label randomly chosen trials of each label, stacked label by label
+    do.call(rbind, lapply(labs, function(L) {
+      idx <- which(lab == L)
+      R[idx[sample.int(length(idx), n_per_label)], , drop = FALSE]
+    }))                                           # (labels x n_per_label) x windows
+  })
+
+  n_pt <- length(labs) * n_per_label
+  n_w  <- length(starts)
+  sites <- sprintf("site_%04d", seq_along(usable))
+  rates <- sapply(site_rates, function(R) as.vector(t(R)))     # rows = pseudo-trial x window
+  if (is.null(dim(rates))) rates <- matrix(rates, ncol = length(usable))
+  colnames(rates) <- sites
+
+  data <- data.frame(
+    labels      = rep(rep(labs, each = n_per_label), each = n_w),
+    time_center = rep((win_start + win_end) / 2, times = n_pt),
+    time_start  = rep(win_start, times = n_pt),
+    time_end    = rep(win_end, times = n_pt),
+    rates, check.names = FALSE, stringsAsFactors = FALSE)
+
+  parts <- do.call(rbind, strsplit(usable, "|", fixed = TRUE))
+  site_table <- data.frame(site = sites, animal = parts[, 1], session = parts[, 2],
+                           neuron = parts[, 3], stringsAsFactors = FALSE)
+
+  message(sprintf("%d neurons x %d pseudo-trials (%d per label: %s) x %d time bins = %d rows",
+                  length(usable), n_pt, n_per_label, paste(labs, collapse = ", "), n_w, nrow(data)))
+  if (length(dropped))
+    message(length(dropped), " neuron(s) dropped for having fewer than ", n_per_label,
+            " trials of some label")
+  list(data = data, sites = site_table, dropped = dropped)
+}
+
+# This data takes some time to be made but I decided it would be best not to save them because they are fairly nested lists
+
+pca_data_odor <- make_pca_format(rasters, label = "labels.odor_ratio", use_labels = c("ratio_68", "ratio_100", "ratio_32", "ratio_0", "ratio_56", "ratio_44" ))
+
+pca_data_difficulty <- make_pca_format(rasters, label = "labels.difficulty")
+
+```
+
+PCA wrangling (a good amount of initial wrangling is taken from my Homework 7):
+
+```{r}
+
+library(tibble)
+library(tidyr)
+
+# Average across pseudo-trials
+
+site_cols_odor <- grep("^site_", names(pca_data_odor$data), value = T)
+site_cols_difficulty <- grep("^site_", names(pca_data_difficulty$data), value = T)
+
+avg_odor <- aggregate(pca_data_odor$data[site_cols_odor], by = pca_data_odor$data[c("labels", "time_center")], FUN = mean)
+
+avg_difficulty <- aggregate(pca_data_difficulty$data[site_cols_difficulty], by = pca_data_difficulty$data[c("labels", "time_center")], FUN = mean)
+
+site_data <- pca_data_odor$data |> select(starts_with("site"))
+site_data_difficulty <- pca_data_difficulty$data |> select(starts_with("site"))
+
+
+correlations <- as.data.frame(cor(site_data))
+correlations_difficulty <- as.data.frame(cor(site_data_difficulty))
+
+correlations <- tibble::rownames_to_column(correlations)
+correlations_difficulty <- tibble::rownames_to_column(correlations_difficulty)
+
+long_corrs <- correlations |> pivot_longer(cols = c(2:ncol(correlations)), names_to = "colname",
+values_to = "correlation")
+long_corrs_difficulty <- correlations_difficulty |> pivot_longer(cols = c(2:ncol(correlations_difficulty)), names_to = "colname",
+values_to = "correlation")
+
+# Removing self-correlations and plotting histograms and heatmaps as a check
+
+for (i in 1:nrow(long_corrs)) {
+  if (long_corrs$rowname[i] == long_corrs$colname[i]) {
+  long_corrs$correlation[i] <- NA
+  }
+}
+for (i in 1:nrow(long_corrs_difficulty)) {
+  if (long_corrs_difficulty$rowname[i] == long_corrs_difficulty$colname[i]) {
+  long_corrs_difficulty$correlation[i] <- NA
+  }
+}
+
+hist(long_corrs$correlation, 
+     col = "steelblue", 
+     xlab = "Correlation",
+     main = "Correlations between Neurons", 
+     breaks = 50)
+
+hist(long_corrs_difficulty$correlation, 
+     col = "steelblue", 
+     xlab = "Correlation",
+     main = "Correlations between Neurons", 
+     breaks = 50)
+
+
+long_corrs |>
+ggplot(aes(x = rowname, y = colname, fill = correlation)) +
+geom_raster() + scale_fill_viridis_c() + theme(axis.text = element_blank(),
+axis.ticks = element_blank()) + labs(title = "Heatmap of Neuron Correlations",
+x = "Site", y = "Site")
+
+long_corrs_difficulty |>
+ggplot(aes(x = rowname, y = colname, fill = correlation)) +
+geom_raster() + scale_fill_viridis_c() + theme(axis.text = element_blank(),
+axis.ticks = element_blank()) + labs(title = "Heatmap of Neuron Correlations",
+x = "Site", y = "Site")
+
+```
+
+PCA Analysis:
+
+```{r}
+
+# Removing zero-variance columns to allow PCA to run
+# Note: difficulty data set dimensionality was significantly reduced due to this modification needed to make prcomp run
+
+avg_odor <- avg_odor |> select(starts_with("site"))
+avg_odor <- avg_odor[, colSums(avg_odor) != 0]
+
+avg_difficulty <- avg_difficulty |> select(starts_with("site"))
+avg_difficulty <- avg_difficulty[, colSums(avg_difficulty) != 0]
+
+# Running PCA and looking at scree plots, then determining number of PCs to epxlain 50% of variance
+
+PCA <- prcomp(avg_odor, scale = TRUE)
+PCA_difficulty <- prcomp(avg_difficulty, scale = TRUE)
+
+PVE <- ((PCA$sdev)^2)/sum(((PCA$sdev)^2))
+PVE_difficulty <- ((PCA_difficulty$sdev)^2)/sum(((PCA_difficulty$sdev)^2))
+
+plot(PVE, xlab = "Principal Component",
+ylab = "Proportion of Variance Explained", main = "Scree Plot for Odor Ratio")
+
+plot(PVE_difficulty, xlab = "Principal Component",
+ylab = "Proportion of Variance Explained", main = "Scree Plot for Difficulty")
+
+cumsum_PVE <- cumsum(PVE)
+cumsum_PVE_difficulty <- cumsum(PVE_difficulty)
+
+which(cumsum_PVE >= 0.5)[1]
+which(cumsum_PVE_difficulty >= 0.5)[1]
+
+# Projecting PCs onto original data and formatting to allow for graphing
+
+avg_odor_temp <- aggregate(pca_data_odor$data[site_cols_odor], by = pca_data_odor$data[c("labels", "time_center")], FUN = mean)[, colSums(avg_odor) != 0]
+
+avg_difficulty_temp <- aggregate(pca_data_difficulty$data[site_cols_difficulty], by = pca_data_difficulty$data[c("labels", "time_center")], FUN = mean)[, colSums(avg_odor) != 0]
+
+projected_data <- predict(PCA)
+projected_data_difficulty <- predict(PCA_difficulty)
+
+projected_data <- as.data.frame(projected_data)
+projected_data_difficulty <- as.data.frame(projected_data_difficulty)
+
+projected_data <- projected_data |> mutate(labels = (avg_odor_temp)$labels)
+projected_data_difficulty <- projected_data_difficulty |> mutate(labels = (avg_difficulty_temp)$labels)
+
+projected_data <- projected_data |> mutate(time = (avg_odor_temp)$time_center)
+projected_data_difficulty <- projected_data_difficulty |> mutate(time = (avg_difficulty_temp)$time_center)
+
+mean_projected_df <- projected_data |>
+group_by(labels, time) |>
+summarize(across(colnames(projected_data)[1:131], mean))
+
+mean_projected_df_difficulty <- projected_data_difficulty |>
+group_by(labels, time) |>
+summarize(across(colnames(projected_data_difficulty)[1:131], mean))
+
+dim(mean_projected_df)
+dim(mean_projected_df_difficulty)
+
+# Final PC trajectory plots for Odor Ratio
+
+mean_projected_df |>
+ggplot(aes(x = PC1, y = PC2, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Odor Ratio", title = "Trajectories for Odor Ratio")
+
+mean_projected_df |>
+ggplot(aes(x = PC3, y = PC4, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Odor Ratio", title = "Trajectories for Odor Ratio")
+
+mean_projected_df |>
+ggplot(aes(x = PC5, y = PC6, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Odor Ratio", title = "Trajectories for Odor Ratio")
+
+# Final PC trajectory plots for Difficulty
+
+mean_projected_df_difficulty |>
+ggplot(aes(x = PC1, y = PC2, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Difficulty", title = "Trajectories for Difficulty")
+
+mean_projected_df_difficulty |>
+ggplot(aes(x = PC3, y = PC4, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Difficulty", title = "Trajectories for Difficulty")
+
+mean_projected_df_difficulty |>
+ggplot(aes(x = PC5, y = PC6, col = as.factor(labels))) +
+geom_path() + geom_point() + labs(col = "Difficulty", title = "Trajectories for Difficulty")
+
+```
+
+Looking at the PCs (i.e., scores) versus time
+
+```{r}
+
+# Getting a data frame with stimulus, time bin center, and PCA for each of the two variables
+
+scores_odor <- cbind(avg_odor_temp[c("labels", "time_center")], PCA$x[, 1:6])
+head(scores_odor)
+dim(scores_odor)
+
+scores_difficulty <- cbind(avg_difficulty_temp[c("labels", "time_center")], PCA_difficulty$x[, 1:6])
+head(scores_difficulty)
+dim(scores_difficulty)
+
+# Reformatting data to plot in panels
+
+scores_odor_long <- pivot_longer(scores_odor, cols = starts_with("PC"), names_to = "PC", values_to = "score")
+
+scores_difficulty_long <- pivot_longer(scores_difficulty, cols = starts_with("PC"), names_to = "PC", values_to = "score")
+
+# Adding PVE to panel titles
+
+for (i in 1:nrow(scores_odor_long)) {
+  if (scores_odor_long$PC[i] == "PC1") {
+    scores_odor_long$PC[i] <- paste(paste0("PC1", ","), paste0(round(PVE[1], 3) * 100, "%"))
+  }
+  else if (scores_odor_long$PC[i] == "PC2") {
+    scores_odor_long$PC[i] <- paste(paste0("PC2", ","), paste0(round(PVE[2], 3) * 100, "%"))
+  }
+  else if (scores_odor_long$PC[i] == "PC3") {
+    scores_odor_long$PC[i] <- paste(paste0("PC3", ","), paste0(round(PVE[3], 3) * 100, "%"))
+  }
+  else if (scores_odor_long$PC[i] == "PC4") {
+    scores_odor_long$PC[i] <- paste(paste0("PC4", ","), paste0(round(PVE[4], 3) * 100, "%"))
+  }
+  else if (scores_odor_long$PC[i] == "PC5") {
+    scores_odor_long$PC[i] <- paste(paste0("PC5", ","), paste0(round(PVE[5], 3) * 100, "%"))
+  }
+  else if (scores_odor_long$PC[i] == "PC6") {
+    scores_odor_long$PC[i] <- paste(paste0("PC6", ","), paste0(round(PVE[6], 3) * 100, "%"))
+  }
+}
+
+for (i in 1:nrow(scores_difficulty_long)) {
+  if (scores_difficulty_long$PC[i] == "PC1") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC1", ","), paste0(round(PVE_difficulty[1], 3) * 100, "%"))
+  }
+  else if (scores_difficulty_long$PC[i] == "PC2") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC2", ","), paste0(round(PVE_difficulty[2], 3) * 100, "%"))
+  }
+  else if (scores_difficulty_long$PC[i] == "PC3") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC3", ","), paste0(round(PVE_difficulty[3], 3) * 100, "%"))
+  }
+  else if (scores_difficulty_long$PC[i] == "PC4") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC4", ","), paste0(round(PVE_difficulty[4], 3) * 100, "%"))
+  }
+  else if (scores_difficulty_long$PC[i] == "PC5") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC5", ","), paste0(round(PVE_difficulty[5], 3) * 100, "%"))
+  }
+  else if (scores_difficulty_long$PC[i] == "PC6") {
+    scores_difficulty_long$PC[i] <- paste(paste0("PC6", ","), paste0(round(PVE_difficulty[6], 3) * 100, "%"))
+  }
+}
+
+# Final plots versus time
+scores_odor_long |> ggplot(aes(x = time_center, y = score, col = labels)) +
+  geom_line(linewidth = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed", col = "red") +
+  facet_wrap(~ PC, ncol = 2, scales = "free_y") +
+  labs(x = "Time from odor onset (ms)", y = "Score", col = "Odor Ratio") + 
+  guides(color = guide_legend(override.aes = list(linewidth = 1.5)))
+
+scores_difficulty_long |> ggplot(aes(x = time_center, y = score, col = labels)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = 0, linetype = "dashed", col = "red") +
+  scale_color_manual(values = c("easy" = "orange", "hard" = "steelblue")) +
+  facet_wrap(~ PC, ncol = 2, scales = "free_y") +
+  labs(x = "Time from odor onset (ms)", y = "Score", col = "Difficulty") +
+  guides(color = guide_legend(override.aes = list(linewidth = 1.5)))
+```
+
